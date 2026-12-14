@@ -15,7 +15,7 @@
   <button type="button" class="sfx-toggle" id="btn-sfx" title="循环：开 / 低 / 关">音效 开</button>
   <aside class="hud-sidebar is-min" id="hudSidebar">
     <button type="button" class="hud-rail" id="btnHudRail" aria-expanded="false" title="展开数据信息">
-      <span>数据信息</span>
+      <span>资产</span>
     </button>
     <div class="hud-sidebar-panel">
       <div class="hud-sidebar-top">
@@ -61,12 +61,19 @@
     <div class="ornament"></div>
 
     <nav class="tabs">
-      <button class="active" data-tab="amp">增幅</button>
+      <button class="active" data-tab="amp" aria-current="page">增幅</button>
       <button data-tab="shop">商城</button>
       <button data-tab="swap">置换</button>
       <button data-tab="calc">演算</button>
       <button data-tab="rules">规则</button>
     </nav>
+
+    <div class="balance-bar">
+      <button class="btn" id="modeSwitch" type="button" aria-pressed="false">无限资产 · 关</button>
+      <span>矛盾 <b id="summaryCrystal"></b></span>
+      <span>幸运符 <b id="summaryCharm"></b></span>
+      <span>泰拉 <b id="summaryTera"></b></span>
+    </div>
 
     <section id="panel-amp" class="panel active">
       <div class="layout">
@@ -74,54 +81,80 @@
           <div class="bag-head">
             <h2>背包</h2>
             <span class="bag-summary" id="bagSummary"></span>
+            <button type="button" class="btn" id="bagToggle" aria-controls="bagControls" aria-expanded="true">收起</button>
           </div>
-          <p class="hint">点一件放进增幅机再打。破坏后这件留下，但不能再放入增幅器。</p>
-          <div class="bag-filters">
-            <button type="button" class="btn active" data-bag-filter="all">全部</button>
-            <button type="button" class="btn" data-bag-filter="weapon">武器</button>
-            <button type="button" class="btn" data-bag-filter="gear">非武器</button>
-            <button type="button" class="btn danger" id="btnDropBroken" disabled>分解损坏</button>
+          <div id="bagControls">
+            <div class="gen-row">
+              <label class="gen-lv">等级
+                <input type="number" id="genLevel" min="0" max="20" value="0" inputmode="numeric">
+              </label>
+              <label class="gen-lv">数量
+                <select id="genCount">
+                  <option value="1">1 件</option><option value="5">5 件</option>
+                  <option value="10">10 件</option><option value="50">50 件</option>
+                </select>
+              </label>
+              <button type="button" class="btn gold" id="btnGenW">生成武器胚子</button>
+              <button type="button" class="btn gold" id="btnGenG">生成非武器胚子</button>
+            </div>
+            <div class="bag-filters">
+              <button type="button" class="btn active" data-bag-filter="all">全部</button>
+              <button type="button" class="btn" data-bag-filter="weapon">武器</button>
+              <button type="button" class="btn" data-bag-filter="gear">非武器</button>
+              <button type="button" class="btn danger" id="btnDropBroken" disabled>分解损坏</button>
+            </div>
+            <div id="inventory" class="inventory"></div>
           </div>
-          <div class="btn-row gen-row">
-            <label class="gen-lv">等级
-              <input type="number" id="genLevel" min="0" max="20" value="0" />
-            </label>
-            <button type="button" class="btn gold" id="btnGenW">生成武器胚子</button>
-            <button type="button" class="btn gold" id="btnGenG">生成非武器胚子</button>
-          </div>
-          <div id="inventory" class="inventory"></div>
         </div>
 
         <div class="forge" id="stage">
-          <div class="forge-title">增幅机</div>
-          <p class="hint">只打背包里选中的那一件。先充值兑泰拉，再买矛盾；开符还要买幸运符。材料不够不能增幅。失败从 +10 起会破坏，胚子留下但不能再放入增幅器。</p>
-          <div class="result-pop" id="pop"></div>
-          <div class="altar empty" id="eqIcon">
-            <div class="altar-marquee" aria-hidden="true">
-              <i></i><i></i><i></i><i></i><i></i><i></i>
-              <i></i><i></i><i></i><i></i><i></i><i></i>
-            </div>
-            <div class="altar-glow"></div>
-            <div class="altar-core">
-              <svg id="eqSvg" viewBox="0 0 96 96" fill="none"></svg>
-            </div>
-            <div class="altar-base">增幅机</div>
+          <div class="stage-head">
+            <h2 class="forge-title">增幅台</h2>
+            <label><input type="checkbox" id="quickAmp"> 快速增幅</label>
           </div>
-          <div class="amp-lv num" id="ampLv">+0</div>
-          <div class="amp-sub" id="ampSub"></div>
+          <div class="stage-item">
+            <div class="altar empty" id="eqIcon">
+              <div class="altar-marquee" aria-hidden="true">
+                <i></i><i></i><i></i><i></i><i></i><i></i>
+                <i></i><i></i><i></i><i></i><i></i><i></i>
+              </div>
+              <div class="altar-glow"></div>
+              <div class="altar-core">
+                <svg id="eqSvg" viewBox="0 0 96 96" fill="none"></svg>
+              </div>
+              <div class="altar-base">增幅机</div>
+            </div>
+            <div class="item-info">
+              <div class="amp-lv num" id="ampLv">+0</div>
+              <div class="amp-sub" id="ampSub"></div>
+            </div>
+          </div>
           <div class="rate-box">
             <div><b class="num" id="rateNow">100%</b><span>本次成功率</span></div>
             <div><b class="num" id="rateBase">100%</b><span>基础概率</span></div>
             <div><b class="num" id="failTxt">必成</b><span id="failHint">本档必成</span></div>
           </div>
           <div class="costs" id="costRow"></div>
+          <div class="supply" id="supply" hidden>
+            <span id="supplyHint"></span>
+            <button type="button" class="btn" id="btnSupply"></button>
+          </div>
           <div class="btn-row center-row">
             <button type="button" class="btn" id="btnCharm">使用幸运符 · 关</button>
           </div>
           <button type="button" class="btn gold btn-amp" id="btnAmp">增 幅</button>
+          <p id="lastAttempt" class="attempt-note" role="status" hidden></p>
+          <div class="btn-row center-row jump-row">
+            <button type="button" class="btn" data-go-tab="swap">置换</button>
+            <button type="button" class="btn" data-go-tab="shop">商城补给</button>
+            <button type="button" class="btn" data-go-tab="calc">期望演算</button>
+          </div>
+        </div>
+
+        <div class="side">
           <div class="auto-box">
             <div class="auto-head">自动增幅</div>
-            <p class="hint">按同样概率替你连点，不播动画。开了幸运符时，低于设定等级不会消耗。</p>
+            <p class="hint" id="autoHint"></p>
             <div class="form-grid auto-grid">
               <label>增幅到
                 <input type="number" id="autoTarget" min="1" max="20" value="7" />
@@ -129,7 +162,10 @@
               <label>间隔毫秒
                 <input type="number" id="autoDelay" min="0" max="2000" value="180" />
               </label>
-              <label id="autoCharmFromWrap" hidden>几级前不用符
+              <label>次数上限
+                <input type="number" inputmode="numeric" id="autoLimit" min="0" max="100000" value="0" />
+              </label>
+              <label id="autoCharmFromWrap" hidden>从几级用符
                 <input type="number" id="autoCharmFrom" min="0" max="20" value="4" />
               </label>
               <label>破坏后
@@ -143,17 +179,12 @@
               <button type="button" class="btn gold" id="btnAuto">开始自动</button>
               <button type="button" class="btn" id="btnStop">停止</button>
             </div>
+            <div class="auto-status" id="autoStatus" hidden>
+              <strong id="autoReason" role="status"></strong>
+              <progress id="autoProgress" aria-label="当前等级与目标等级"></progress>
+              <p id="autoStats"></p>
+            </div>
           </div>
-          <div class="btn-row center-row jump-row">
-            <button type="button" class="btn gold" data-go-tab="swap">去做置换</button>
-            <button type="button" class="btn" data-go-tab="shop">去商城</button>
-            <button type="button" class="btn" data-go-tab="calc">去看演算</button>
-          </div>
-        </div>
-
-        <div class="side">
-          <h2>本次概率</h2>
-          <p class="hint" id="oddsHint">独立随机。没有垫刀，也没有伪随机补偿。</p>
           <h2>增幅记录</h2>
           <div id="log" class="history"></div>
         </div>
@@ -161,6 +192,10 @@
     </section>
 
     <section id="panel-shop" class="panel">
+      <div class="shop-return">
+        <span id="shopNeed"></span>
+        <button class="btn" data-go-tab="amp">返回增幅台</button>
+      </div>
       <div class="block">
         <h2>充值</h2>
         <p class="hint">点一下立刻到账，不走真实支付。</p>
@@ -282,7 +317,7 @@
     </footer>
   </div>
 
-  <div class="swap-overlay" id="swapOverlay" hidden>
+  <div class="swap-overlay" id="swapOverlay" role="dialog" aria-modal="true" aria-labelledby="swapPickTitle" hidden>
     <div class="swap-overlay-bg" id="swapOverlayBg"></div>
     <div class="swap-pick-card">
       <div class="swap-pick-head">
@@ -307,8 +342,8 @@
       <div class="max20-mark-foot">MAX AMPLIFY</div>
     </div>
   </div>
-  <div class="toast" id="toast"></div>
-  <div class="amp-overlay" id="ampOverlay" hidden>
+  <div class="toast" id="toast" role="status"></div>
+  <div class="amp-overlay" id="ampOverlay" role="dialog" aria-modal="true" aria-label="增幅结果" hidden>
     <div class="amp-overlay-bg" id="ampOverlayBg"></div>
     <div class="amp-anim" id="ampAnim">
       <div class="amp-rings">

@@ -21,6 +21,9 @@
     hud: { open: false },
   };
 
+  const autoFields = ["autoTarget", "autoDelay", "autoCharmFrom", "autoLimit", "autoDestroy"];
+  let autoRun = null;
+
   function uid() {
     return "e" + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
   }
@@ -422,6 +425,12 @@
       infBtn.textContent = isInfinite() ? "无限资产 · 开" : "无限资产 · 关";
       infBtn.classList.toggle("active", isInfinite());
     }
+    set("summaryCrystal", hold(w.crystal));
+    set("summaryCharm", hold(w.charm));
+    set("summaryTera", hold(w.tera, true));
+    const mode = byId("modeSwitch");
+    mode.setAttribute("aria-pressed", String(isInfinite()));
+    mode.textContent = isInfinite() ? "无限资产 · 开" : "无限资产 · 关";
     renderExchangePreview();
   }
 
@@ -589,6 +598,7 @@
     state.wallet = sanitizeWallet(w);
     save();
     renderWallet();
+    renderStage();
     clampExQty();
     sfx("tab");
     toast("兑得 " + fmtHold(income * qty) + " 泰拉");
@@ -607,6 +617,8 @@
       wallet: getWallet(),
       infinite: isInfinite(),
       hud: sanitizeHud(state.hud),
+      quickAmp: byId("quickAmp").checked,
+      autoSettings: Object.fromEntries(autoFields.map((id) => [id, byId(id).value])),
     }));
   }
 
@@ -637,7 +649,8 @@
         charm: Math.max(0, Number(e.charm) || 0),
         broken: !!e.broken,
       }));
-      state.selectedId = raw.selectedId || (state.bag[0] && state.bag[0].id) || null;
+      state.selectedId = raw.selectedId === null ? null :
+        state.bag.find((e) => e.id === raw.selectedId && isLive(e))?.id || state.bag.find(isLive)?.id || null;
       state.bagFilter = raw.bagFilter || "all";
       state.gear = { ...state.gear, ...(raw.gear || {}) };
       state.useCharm = !!raw.useCharm;
@@ -657,6 +670,14 @@
       state.wallet = sanitizeWallet(raw.wallet);
       state.infinite = !!raw.infinite;
       state.hud = sanitizeHud(raw.hud);
+      byId("quickAmp").checked = !!raw.quickAmp;
+      for (const id of autoFields) {
+        const val = raw.autoSettings?.[id];
+        if (val == null || val === "") continue;
+        const field = byId(id);
+        if (id === "autoDestroy") field.value = val === "stop" ? "stop" : "replace";
+        else field.value = clampNum(val, Number(field.min), Number(field.max));
+      }
       return true;
     } catch {
       return false;
@@ -671,7 +692,23 @@
     }).sort((a, b) => Number(!!a.broken) - Number(!!b.broken) || b.level - a.level || Number(b.weapon) - Number(a.weapon));
   }
 
+  const narrowScreen = matchMedia("(max-width: 1020px)");
+
+  function expandBag(expand) {
+    const isOpen = expand || !narrowScreen.matches || !selected();
+    byId("bagControls").hidden = !isOpen;
+    const toggle = byId("bagToggle");
+    toggle.hidden = !selected();
+    toggle.setAttribute("aria-expanded", String(isOpen));
+    toggle.textContent = isOpen ? "收起" : "换件 / 生成";
+    if (isOpen && narrowScreen.matches) {
+      const active = $("#inventory .selected");
+      if (active) byId("inventory").scrollLeft = active.offsetLeft - byId("inventory").offsetLeft;
+    }
+  }
+
   function renderBag() {
+    expandBag(!byId("bagControls").hidden);
     const list = visibleBag();
     const w = state.bag.filter((e) => e.weapon).length;
     const g = state.bag.length - w;
@@ -686,7 +723,9 @@
       btn.classList.toggle("active", btn.dataset.bagFilter === state.bagFilter);
     });
     if (!list.length) {
-      byId("inventory").innerHTML = '<p class="hint">背包是空的。点上面的按钮生成武器或非武器胚子。</p>';
+      byId("inventory").innerHTML = state.bag.length
+        ? '<p class="hint">没有这一类胚子，切换「全部」查看背包。</p>'
+        : '<p class="hint">选等级和数量，生成的第一件会自动上台。</p>';
       return;
     }
     byId("inventory").innerHTML = list.map((e) => {
@@ -735,17 +774,13 @@
   function renderCharmButtons(usable) {
     const altar = byId("btnCharm");
     const calc = byId("btnMcCharm");
-    if (usable) {
-      altar.disabled = false;
-      altar.className = "btn" + (state.useCharm ? " gold" : "");
-      altar.textContent = state.useCharm
-        ? "使用幸运符 · 开（+" + D.charmBonus(selected() ? selected().level : C.charm.minLevel) + "%）"
-        : "使用幸运符 · 关";
-    } else {
-      altar.disabled = true;
-      altar.className = "btn";
-      altar.textContent = "使用幸运符 · +" + C.charm.minLevel + " 起可用";
-    }
+    const item = selected();
+    altar.disabled = !item || item.level >= D.MAX_LEVEL || state.auto;
+    altar.setAttribute("aria-pressed", String(state.useCharm));
+    altar.className = "btn" + (state.useCharm ? " gold" : "");
+    const threshold = state.auto ? Math.max(C.charm.minLevel, autoRun.charmFrom) : C.charm.minLevel;
+    const effect = usable && item?.level >= threshold ? "额外 +" + D.charmBonus(item.level) + "%" : "+" + threshold + " 起生效";
+    altar.textContent = "幸运符 · " + (state.useCharm ? "开" : "关") + "（" + effect + "）";
     calc.className = "btn" + (state.mcCharm ? " gold" : "");
     calc.textContent = state.mcCharm ? "演算用幸运符 · 开" : "演算用幸运符 · 关";
     const mcWrap = byId("mcCharmFromWrap");
@@ -754,16 +789,61 @@
     if (autoWrap) autoWrap.hidden = !state.useCharm;
   }
 
+  function supplyPlan(cost) {
+    const w = getWallet();
+    const missing = [];
+    let total = 0;
+    let available = true;
+    for (const key of ["crystal", "charm"]) {
+      const qty = Math.max(0, cost[key] - w[key]);
+      if (!qty) continue;
+      const item = findGoods(key);
+      const price = goodsPrice(item);
+      available &&= price > 0 && item.currency === "tera" && item.give[key] === 1 && qty <= shopCfg().maxBuy;
+      missing.push(currencyName(key) + " × " + fmt(qty));
+      total += price * qty;
+    }
+    return {
+      items: missing.join("、"),
+      canBuy: available && total > 0 && total <= w.tera,
+      total,
+    };
+  }
+
+  function supplyOnce() {
+    const cur = selected();
+    if (!cur || state.auto || state.fusing || cur.level >= D.MAX_LEVEL || isInfinite()) return;
+    const cost = E.attemptCost(cur.level, cur.weapon, state.useCharm);
+    if (!ampBlockReason(cost)) return;
+    const plan = supplyPlan(cost);
+    if (!plan.canBuy) return goTab("shop");
+    const wallet = getWallet();
+    state.wallet = sanitizeWallet({
+      ...wallet,
+      tera: wallet.tera - plan.total,
+      crystal: Math.max(wallet.crystal, cost.crystal),
+      charm: Math.max(wallet.charm, cost.charm),
+    });
+    render();
+    clampAllBuyQty();
+    log("补给 · " + plan.items + " · 泰拉 −" + fmtHold(plan.total));
+    toast("已补齐本次增幅材料");
+  }
+
   function renderStage() {
     const cur = selected();
-    const charmOn = state.useCharm;
-
-    if (state.fusing && byId("ampOverlay") && byId("ampOverlay").hidden) state.fusing = false;
+    const charmOn = state.useCharm && (!state.auto || cur?.level >= autoRun.charmFrom);
+    byId("failTxt").dataset.risk = "";
+    byId("supply").hidden = true;
+    byId("shopNeed").textContent = "模拟商城 · 使用模拟资产";
+    updateAutoControls();
     if (!cur) {
       byId("eqSvg").innerHTML = iconSvg(true, true);
       byId("eqIcon").className = "altar empty";
       byId("ampLv").textContent = "未选择";
-      byId("ampSub").innerHTML = "从左侧背包点一件次元灵驿放进增幅机";
+      byId("ampSub").textContent = state.bag.some(isLive) ? "从背包选择一件胚子" : "先在背包生成胚子";
+      byId("btnAmp").textContent = "等待放入胚子";
+      renderStage._id = null;
       byId("rateNow").textContent = "—";
       byId("rateBase").textContent = "—";
       byId("failTxt").textContent = "—";
@@ -778,22 +858,21 @@
     const usable = D.canUseCharm(from);
     const rate = E.successRate(from, charmOn);
     const base = D.BASE_SUCCESS[from] || 0;
-    const bonus = charmOn && usable ? D.charmBonus(from) : 0;
     const vfx = D.vfxStage(from);
 
     if (!state.auto || renderStage._id !== cur.id) {
       byId("eqSvg").innerHTML = iconSvg(cur.weapon, false);
       renderStage._id = cur.id;
-      byId("ampSub").innerHTML =
-        "次元灵驿（" + (cur.weapon ? "武器" : "非武器") + "）" +
-        (vfx ? " · <em>" + vfx.name + "</em>" : "") +
-        "<br>" + attrText(from, cur.weapon);
     }
+    byId("ampSub").innerHTML =
+      "次元灵驿（" + (cur.weapon ? "武器" : "非武器") + "）" +
+      (vfx ? " · <em>" + vfx.name + "</em>" : "") +
+      "<br>" + attrText(from, cur.weapon);
     byId("eqIcon").className = "altar " + (cur.weapon ? "weapon " : "gear ") + vfxClass(from) + " " + successGlowClass(from);
     byId("ampLv").textContent = "+" + from;
 
     byId("rateNow").textContent = from >= D.MAX_LEVEL ? "—" : rate + "%";
-    byId("rateBase").textContent = from >= D.MAX_LEVEL ? "—" : base + "%" + (bonus ? " +" + bonus + "%" : "");
+    byId("rateBase").textContent = from >= D.MAX_LEVEL ? "—" : base + "%";
 
     if (from >= D.MAX_LEVEL) {
       byId("failTxt").textContent = "满级";
@@ -801,29 +880,35 @@
     } else {
       const rule = D.failRule(from);
       byId("failTxt").textContent = D.failLabel(from);
+      byId("failTxt").dataset.risk = rule.type;
       byId("failHint").textContent =
-        rule.type === "destroy" ? "失败则破坏，留下但不能再放入增幅器" :
+        rule.type === "destroy" ? "失败后不可用" :
         rule.type === "downgrade" ? "失败则掉级" : "本档必成";
     }
 
-    if (!state.auto) renderCharmButtons(usable);
+    renderCharmButtons(usable);
 
     const cost = E.attemptCost(from, cur.weapon, charmOn && usable);
-    const w = getWallet();
     const lack = from >= D.MAX_LEVEL ? null : ampBlockReason(cost);
-    const shortCry = !isInfinite() && w.crystal < cost.crystal;
-    const shortCharm = !isInfinite() && (cost.charm || 0) > 0 && w.charm < cost.charm;
-    const holdCry = isInfinite() ? "无限" : fmt(w.crystal);
-    const holdCharm = isInfinite() ? "无限" : fmt(w.charm);
-    byId("costRow").innerHTML = from >= D.MAX_LEVEL
-      ? '<div class="cost">已达增幅上限 ' + D.MAX_LEVEL + "</div>"
-      : `<div class="cost${shortCry ? " is-short" : ""}">矛盾 <strong class="num">${fmt(cost.crystal)}</strong> / 持有 ${holdCry}</div>
-         <div class="cost">金币 <strong class="num">${fmt(cost.gold)}</strong></div>
-         <div class="cost${shortCharm ? " is-short" : ""}">幸运符 <strong class="num">${cost.charm}</strong> / 持有 ${holdCharm}</div>` +
-        (lack ? '<div class="cost is-short">' + lack + "</div>" : "");
-
-    if (state.fusing && byId("ampOverlay") && byId("ampOverlay").hidden) state.fusing = false;
-    byId("btnAmp").disabled = from >= D.MAX_LEVEL || state.fusing || state.auto || !!lack;
+    const maxed = from >= D.MAX_LEVEL;
+    byId("costRow").innerHTML = maxed
+      ? '<div class="cost">已达增幅上限 +' + D.MAX_LEVEL + "</div>"
+      : `<div class="cost">矛盾 <strong>${fmt(cost.crystal)}</strong></div>
+         <div class="cost">金币 <strong>${fmt(cost.gold)}</strong></div>
+         <div class="cost">幸运符 <strong>${cost.charm}</strong></div>`;
+    if (lack && !state.auto) {
+      const plan = supplyPlan(cost);
+      byId("supply").hidden = false;
+      const hint = "还差 " + plan.items;
+      byId("supplyHint").textContent = hint;
+      byId("shopNeed").textContent = hint;
+      byId("btnSupply").textContent = plan.canBuy ? "补齐 · " + fmtHold(plan.total) + " 泰拉" : "去商城补给";
+    } else if (cur && !maxed) {
+      byId("shopNeed").textContent = "已备齐下一次增幅的材料";
+    }
+    const action = byId("btnAmp");
+    action.textContent = maxed ? "已达满级" : state.auto ? "自动增幅中" : "增幅  +" + from + " → +" + (from + 1);
+    action.disabled = maxed || state.fusing || state.auto || !!lack;
   }
 
   function renderTable() {
@@ -881,10 +966,7 @@
     const cur = selected();
     if (!cur) return;
     const card = document.querySelector('#inventory .embryo[data-id="' + cur.id + '"]');
-    if (!card) {
-      renderBag();
-      return;
-    }
+    if (!card) return;
     const lv = card.querySelector(".embryo-lv");
     if (lv) lv.textContent = "+" + cur.level;
     const costs = card.querySelectorAll(".embryo-cost b");
@@ -912,8 +994,6 @@
     renderStage();
     renderSpent();
     renderWallet();
-    const cur = selected();
-    if (cur) renderCharmButtons(D.canUseCharm(cur.level));
     if (opts && opts.deferSave) scheduleSave();
     else save();
   }
@@ -923,6 +1003,7 @@
     overlay.hidden = true;
     overlay.className = "amp-overlay";
     overlay._payload = null;
+    $(".app").inert = false;
     hideMax20Flash();
     sfx("stopCharge");
     byId("ampAnim").hidden = false;
@@ -930,6 +1011,7 @@
     state.fusing = false;
     clearTimeout(closeAmpOverlay._t);
     render();
+    byId("btnAmp").focus({ preventScroll: true });
   }
 
   function successGlowClass(from) {
@@ -1009,7 +1091,7 @@
     byId("ampResultTo").textContent = payload.toText;
     byId("ampResultMeta").innerHTML = payload.meta;
     sfx("stopCharge");
-    state.fusing = false;
+    byId("btnCloseResult").focus({ preventScroll: true });
     if (kind === "success" && payload.to >= D.MAX_LEVEL) flashMax20();
     render();
   }
@@ -1027,6 +1109,8 @@
     clearTimeout(closeAmpOverlay._t);
     closeAmpOverlay._t = setTimeout(() => showAmpResult(payload), C.anim.chargeMs);
     overlay._payload = payload;
+    $(".app").inert = true;
+    byId("btnSkipAnim").focus({ preventScroll: true });
   }
 
   function skipAmpAnim() {
@@ -1048,15 +1132,17 @@
       return;
     }
     state.selectedId = id;
+    expandBag(false);
     sfx("tab");
     render();
   }
 
   function dropEmbryo(id) {
     const item = state.bag.find((e) => e.id === id);
-    if (!item) return;
+    if (!item || state.auto) return;
+    if (!item.broken && !confirm("分解 +" + item.level + (item.weapon ? " 武器" : " 非武器") + "胚子？分解后无法恢复。")) return;
     state.bag = state.bag.filter((e) => e.id !== id);
-    if (state.selectedId === id) state.selectedId = state.bag[0] ? state.bag[0].id : null;
+    if (state.selectedId === id) state.selectedId = state.bag.find(isLive)?.id || null;
     log("分解了一件 " + (item.weapon ? "武器" : "非武器") + " +" + item.level + "（几乎不返还）");
     toast("已分解 +" + item.level);
     sfx("downgrade");
@@ -1080,35 +1166,17 @@
     render();
   }
 
-  function retireDestroyed() {
-    const cur = state.bag.find((e) => e.id === state.selectedId);
-    if (!cur) return;
-    cur.broken = true;
-    const kind = cur.weapon;
-    if (!selectNext(kind)) {
-      const live = state.bag.find((e) => !e.broken);
-      state.selectedId = live ? live.id : null;
-    }
-    return kind;
-  }
-
   function selectNext(weapon) {
-    const live = state.bag.filter((e) => !e.broken);
-    const same = live.filter((e) => e.weapon === weapon);
-    const pool = same.length ? same : live;
-    const next = pool.slice().sort((a, b) => a.level - b.level)[0];
-    if (!next) return false;
-    state.selectedId = next.id;
-    return true;
+    const same = state.bag.filter((e) => isLive(e) && e.weapon === weapon);
+    const next = same.sort((a, b) => a.level - b.level)[0];
+    state.selectedId = next?.id || null;
+    return !!next;
   }
 
   function amplifyOnce(opts) {
     const silent = opts && opts.silent;
+    if (!silent && (state.auto || !byId("ampOverlay").hidden)) return { result: "busy" };
     if (!silent) sfx("unlock");
-    if (!silent && state.fusing) {
-      if (byId("ampOverlay") && !byId("ampOverlay").hidden) return { result: "busy" };
-      state.fusing = false;
-    }
     const cur = selected();
     if (!cur) {
       toast("先在背包里选一件放进增幅机", "deny");
@@ -1189,12 +1257,21 @@
         meta: kindName + "次元灵驿留下，不能再放入增幅器　成功率 " + out.rate + "%<br>材料不返还",
         animMeta: kindName + " +" + from + " → +" + (from + 1),
       };
-      retireDestroyed();
+      cur.broken = true;
+      state.selectedId = null;
+      if (!silent) selectNext(cur.weapon);
     }
-    if (!silent && payload) state.fusing = true;
-    if (silent) render({ light: out.result !== "destroy" });
-    else render();
-    if (!silent && payload) playAmpSequence(payload);
+    if (silent) return out;
+    const quick = byId("quickAmp").checked;
+    state.fusing = !quick && !!payload;
+    const note = byId("lastAttempt");
+    note.hidden = false;
+    note.dataset.result = out.result;
+    note.textContent = kindName + " +" + from + " → " + (out.result === "destroy" ? "已破坏" : "+" + out.to) +
+      " · 矛盾 −" + fmt(cost.crystal) + (cost.charm ? " · 幸运符 −" + cost.charm : "");
+    render();
+    if (state.fusing) playAmpSequence(payload);
+    else sfx("playResult", out.result);
     return out;
   }
 
@@ -1203,6 +1280,8 @@
     if (!overlay) return;
     overlay.hidden = true;
     overlay.classList.remove("show");
+    $(".app").inert = false;
+    $(`[data-slot-pick="${state.selectedSlot}"]`)?.focus({ preventScroll: true });
   }
 
   function openSwapPick(slotId) {
@@ -1236,6 +1315,8 @@
     const overlay = byId("swapOverlay");
     overlay.hidden = false;
     overlay.classList.add("show");
+    $(".app").inert = true;
+    byId("btnCloseSwapPick").focus({ preventScroll: true });
     sfx("tab");
     renderSlots();
   }
@@ -1273,67 +1354,123 @@
   function craftEmbryo(weapon) {
     const level = clampNum(byId("genLevel").value, 0, D.MAX_LEVEL);
     byId("genLevel").value = level;
-    const item = makeEmbryo(weapon, level);
-    state.bag.unshift(item);
-    if (!selected()) state.selectedId = item.id;
-    toast("已生成 +" + level + " " + (weapon ? "武器" : "非武器") + "胚子");
+    const count = Number(byId("genCount").value);
+    const items = Array.from({ length: count }, () => makeEmbryo(weapon, level));
+    state.bag.unshift(...items);
+    if (!selected()) {
+      state.selectedId = items[0].id;
+      expandBag(false);
+    }
+    if (state.bagFilter !== (weapon ? "weapon" : "gear")) state.bagFilter = "all";
+    toast("已生成 " + count + " 件 +" + level + (weapon ? " 武器" : " 非武器") + "胚子");
     sfx("tab");
-    render();
-    return item;
-  }
-
-  let autoTimer = 0;
-  function stopAuto() {
-    state.auto = false;
-    clearTimeout(autoTimer);
-    byId("btnAuto").textContent = "开始自动";
-    flushSave();
     render();
   }
 
   function clampNum(v, a, b) {
-    const n = Number(v);
-    if (Number.isNaN(n)) return a;
+    const n = Math.trunc(Number(v));
+    if (!Number.isFinite(n)) return a;
     return Math.max(a, Math.min(b, n));
+  }
+
+  let autoTimer = 0;
+
+  function updateAutoControls() {
+    const cur = selected();
+    const target = clampNum(byId("autoTarget").value, 1, D.MAX_LEVEL);
+    const from = Number(byId("autoCharmFrom").value);
+    const useCharm = state.useCharm && cur?.level >= from;
+    const missing = cur && cur.level < target && ampBlockReason(E.attemptCost(cur.level, cur.weapon, useCharm));
+    const start = byId("btnAuto");
+    start.hidden = state.auto;
+    byId("btnStop").hidden = !state.auto;
+    start.disabled = !cur || cur.level >= target || !!missing || state.fusing;
+    start.textContent = "自动增幅至 +" + target;
+    let hint = "次数上限为 0 时不限次。切换页面会停止。";
+    if (!cur) hint = "请先放入一件胚子。";
+    else if (cur.level >= D.MAX_LEVEL) hint = "已满级，请更换胚子。";
+    else if (cur.level >= target) hint = "当前 +" + cur.level + "，目标需高于当前等级。";
+    else if (missing) hint = "自动增幅材料不足，请补给或开启无限资产。";
+    byId("autoHint").textContent = hint;
+  }
+
+  function lockAutoControls(locked) {
+    $(".bag-col").inert = locked;
+    $(".auto-grid").inert = locked;
+    for (const id of ["modeSwitch", "btnInfiniteWallet", "btnClearSpent", "btnClearWallet", "quickAmp"]) {
+      byId(id).disabled = locked;
+    }
+  }
+
+  function reportAuto(reason) {
+    const run = autoRun;
+    const level = selected()?.level ?? 0;
+    const label = (run.weapon ? "武器" : "非武器") + " · 起始 +" + run.start + " · 目标 +" + run.target;
+    const counts = `${run.count} 次 · 成功 ${run.success} · 降级 ${run.downgrade} · 破坏 ${run.destroy}`;
+    const spent = "矛盾 " + fmt(state.spent.crystal - run.initial.crystal) +
+      " · 幸运符 " + fmt(state.spent.charm - run.initial.charm);
+    byId("autoStatus").hidden = false;
+    const progress = selected() ? " · 当前 +" + level + " / +" + run.target : "";
+    byId("autoReason").textContent = (reason || "自动增幅中") + progress;
+    byId("autoStats").textContent = counts + "\n" + spent;
+    byId("autoProgress").max = run.target;
+    byId("autoProgress").value = Math.min(level, run.target);
+    if (reason) log(`<strong>${label} · ${reason}</strong><br>${counts}<br>${spent}`);
+  }
+
+  function stopAuto(reason) {
+    if (!state.auto) return;
+    clearTimeout(autoTimer);
+    state.auto = false;
+    lockAutoControls(false);
+    reportAuto(reason);
+    autoRun = null;
+    clearTimeout(saveTimer);
+    saveTimer = 0;
+    render();
   }
 
   function autoTick() {
     if (!state.auto) return;
-    const target = clampNum(byId("autoTarget").value, 1, D.MAX_LEVEL);
+    const run = autoRun;
     const cur = selected();
-    if (cur && cur.level >= target) {
-      toast("已达到 +" + target);
-      stopAuto();
-      return;
-    }
-    if (!cur) {
-      toast("背包里没有选中的胚子", "deny");
-      stopAuto();
-      return;
-    }
-    const kind = cur.weapon;
-    const charmFrom = clampNum(byId("autoCharmFrom").value, 0, D.MAX_LEVEL);
+    if (!cur || cur.weapon !== run.weapon) return stopAuto("没有同类型备用胚子");
+    if (cur.level >= run.target) return stopAuto("已达到 +" + run.target);
     const out = amplifyOnce({
       silent: true,
-      useCharm: state.useCharm && cur.level >= charmFrom,
+      useCharm: state.useCharm && cur.level >= run.charmFrom,
     });
-    if (out.result === "poor" || out.result === "full") {
-      stopAuto();
-      return;
-    }
+    if (out.result === "poor") return stopAuto("材料不足");
+    if (out.result === "full" || out.result === "dead") return stopAuto("当前胚子无法继续");
+    run.count++;
+    run[out.result]++;
     if (out.result === "destroy") {
-      if (byId("autoDestroy").value === "stop") {
-        stopAuto();
-        return;
-      }
-      if (!selectNext(kind)) {
-        toast("没有同类型备用胚子，请先生成", "deny");
-        stopAuto();
-        return;
-      }
+      if (!run.replace) return stopAuto("胚子已破坏");
+      if (!selectNext(run.weapon)) return stopAuto("没有同类型备用胚子");
     }
-    const delay = clampNum(byId("autoDelay").value, 0, C.auto.maxDelay);
-    autoTimer = setTimeout(autoTick, delay);
+    if (selected().level >= run.target) return stopAuto("已达到 +" + run.target);
+    if (run.limit && run.count >= run.limit) return stopAuto("达到次数上限");
+    reportAuto();
+    render({ light: out.result !== "destroy" });
+    autoTimer = setTimeout(autoTick, run.delay);
+  }
+
+  function startAuto() {
+    const cur = selected();
+    if (state.auto || state.fusing || !cur || !byId("ampOverlay").hidden) return;
+    autoRun = {
+      start: cur.level, weapon: cur.weapon, initial: { ...state.spent },
+      count: 0, success: 0, downgrade: 0, destroy: 0,
+      target: clampNum(byId("autoTarget").value, 1, D.MAX_LEVEL),
+      delay: clampNum(byId("autoDelay").value, 0, C.auto.maxDelay),
+      limit: clampNum(byId("autoLimit").value, 0, 100000),
+      charmFrom: clampNum(byId("autoCharmFrom").value, 0, D.MAX_LEVEL),
+      replace: byId("autoDestroy").value === "replace",
+    };
+    state.auto = true;
+    byId("lastAttempt").hidden = true;
+    lockAutoControls(true);
+    autoTick();
   }
 
   let mcBusy = false;
@@ -1569,7 +1706,13 @@
   }
 
   function goTab(name) {
-    $$(".tabs button").forEach((t) => t.classList.toggle("active", t.dataset.tab === name));
+    if (state.auto && name !== "amp") stopAuto("切换页面，已停止");
+    $$(".tabs button").forEach((t) => {
+      t.classList.toggle("active", t.dataset.tab === name);
+      if (t.dataset.tab === name) t.setAttribute("aria-current", "page");
+      else t.removeAttribute("aria-current");
+    });
+    if (window.scrollY > $(".tabs").offsetTop) $(".tabs").scrollIntoView({ block: "start" });
     $$(".panel").forEach((p) => p.classList.toggle("active", p.id === "panel-" + name));
     if (name === "shop") {
       syncMarketInputs();
@@ -1646,6 +1789,23 @@
     bindClamp("mcCharmFrom", 0, D.MAX_LEVEL);
     bindClamp("mcFillLv", 0, D.MAX_LEVEL);
     bindClamp("autoTarget", 1, D.MAX_LEVEL);
+    bindClamp("genLevel", 0, D.MAX_LEVEL);
+    bindClamp("autoLimit", 0, 100000);
+    bindClamp("autoDelay", 0, C.auto.maxDelay);
+    for (const id of autoFields) {
+      byId(id).addEventListener("input", updateAutoControls);
+      byId(id).addEventListener("change", () => { updateAutoControls(); save(); });
+    }
+    byId("quickAmp").addEventListener("change", save);
+    byId("modeSwitch").onclick = toggleInfinite;
+    byId("btnSupply").onclick = supplyOnce;
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden && state.auto) stopAuto("页面转入后台，已停止");
+    });
+    window.addEventListener("pagehide", () => {
+      if (state.auto) stopAuto("离开页面，已停止");
+      else if (saveTimer) flushSave();
+    });
     bindClamp("autoCharmFrom", 0, D.MAX_LEVEL);
     byId("btnHudRail").onclick = toggleHud;
     byId("btnHudFold").onclick = toggleHud;
@@ -1723,14 +1883,16 @@
       swapWith(id);
     });
     document.addEventListener("keydown", (ev) => {
-      if (ev.key === "Escape" && byId("swapOverlay") && !byId("swapOverlay").hidden) closeSwapPick();
+      if (ev.key !== "Escape") return;
+      if (!byId("swapOverlay").hidden) closeSwapPick();
+      else if (!byId("ampOverlay").hidden) {
+        if (byId("ampResult").hidden) skipAmpAnim();
+        else closeAmpOverlay();
+      } else if (state.hud.open) toggleHud();
+      else if (state.auto) stopAuto("手动停止");
     });
     byId("btnCharm").onclick = () => {
-      const cur = selected();
-      if (!cur || !D.canUseCharm(cur.level)) {
-        toast("从 +" + C.charm.minLevel + " 起才能使用幸运符", "deny");
-        return;
-      }
+      if (!selected() || state.auto || state.fusing) return;
       state.useCharm = !state.useCharm;
       sfx("tab");
       render();
@@ -1740,18 +1902,13 @@
       sfx("tab");
       renderCharmButtons(selected() && D.canUseCharm(selected().level));
     };
+    byId("bagToggle").onclick = () => expandBag(byId("bagControls").hidden);
+    narrowScreen.addEventListener("change", () => expandBag(false));
     byId("btnGenW").onclick = () => craftEmbryo(true);
     byId("btnGenG").onclick = () => craftEmbryo(false);
     byId("btnMc").onclick = runMonteCarlo;
-    byId("btnStop").onclick = stopAuto;
-    byId("btnAuto").onclick = () => {
-      if (state.auto) { stopAuto(); return; }
-      if (!selected()) { toast("先选一件胚子", "deny"); return; }
-      state.auto = true;
-      byId("btnAuto").textContent = "自动中";
-      render();
-      autoTick();
-    };
+    byId("btnStop").onclick = () => stopAuto("手动停止");
+    byId("btnAuto").onclick = startAuto;
     byId("btnDropBroken").onclick = dropBroken;
     byId("btnInfiniteWallet").onclick = toggleInfinite;
     byId("btnClearWallet").onclick = clearWallet;
@@ -1851,5 +2008,6 @@
   renderMcGear();
   renderTable();
   render();
-  log("先去商城备好矛盾；开符还要幸运符。点背包里的胚子放进增幅机再打。");
+  expandBag(false);
+  if (!state.bag.length) log("生成胚子后，可打开无限资产试打，或去商城购买材料。");
 })();
